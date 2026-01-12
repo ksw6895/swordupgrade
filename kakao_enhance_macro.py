@@ -29,6 +29,9 @@ AFTER_SEND_DELAY = 0.8
 SELECTION_SETTLE = 0.1
 DRAG_DURATION = 0.2
 TAB_DELAY = 0.3
+FAST_MODE_GAP = 4
+FAST_SEND_INTERVAL = 0.5
+FAST_MODE_DEFAULT = True
 
 
 def parse_args():
@@ -204,6 +207,7 @@ def latest_result(chat_text):
         return 0, None, None, None
     last = matches[-1]
     tail = chat_text[last.start():]
+    tail = strip_trailing_commands(tail)
     signature = f"{last.group(1)}|{tail}"
     return len(matches), last.group(1), tail, signature
 
@@ -229,6 +233,15 @@ def last_non_empty_line(text):
 def is_pending_command(chat_text):
     last_line = last_non_empty_line(chat_text)
     return last_line.endswith(COMMAND_TEXT)
+
+
+def strip_trailing_commands(text):
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and lines[-1].strip() == COMMAND_TEXT:
+        lines.pop()
+    return "\n".join(lines)
 
 
 def wait_for_new_result(
@@ -257,6 +270,31 @@ def wait_for_new_result(
     return prev_count, None, None, prev_signature
 
 
+def poll_latest_result(
+    prev_count,
+    prev_signature,
+    chat_pos,
+    copy_mode,
+    tail_pages,
+    drag_start,
+    drag_end,
+    input_pos,
+):
+    chat_text = copy_chat_text(
+        chat_pos, copy_mode, tail_pages, drag_start, drag_end, input_pos
+    )
+    count, result_type, tail, signature = latest_result(chat_text)
+    if signature and (count > prev_count or signature != prev_signature):
+        return count, result_type, tail, signature
+    return prev_count, None, None, prev_signature
+
+
+def should_fast_mode(current_level, target_level):
+    if current_level is None:
+        return FAST_MODE_DEFAULT
+    return current_level <= target_level - FAST_MODE_GAP
+
+
 def main():
     args = parse_args()
     if args.prompt_target or ("--target" not in sys.argv):
@@ -281,36 +319,59 @@ def main():
     prev_text = copy_chat_text(
         chat_pos, args.copy_mode, args.tail_pages, drag_start, drag_end, input_pos
     )
-    prev_count, _, _, prev_signature = latest_result(prev_text)
+    prev_count, prev_type, prev_tail, prev_signature = latest_result(prev_text)
 
     current_level = None
+    if prev_type == "강화 파괴":
+        current_level = 0
+    elif prev_type:
+        prev_level = extract_level(prev_tail)
+        if prev_level is not None:
+            current_level = prev_level
     attempts = 0
 
     while True:
         attempts += 1
+        fast_mode = should_fast_mode(current_level, args.target)
         send_command(input_pos, args.input_mode, args.type_interval)
-        time.sleep(AFTER_SEND_DELAY)
-
-        prev_count, result_type, tail, prev_signature = wait_for_new_result(
-            prev_count,
-            prev_signature,
-            chat_pos,
-            args.timeout,
-            args.copy_mode,
-            args.tail_pages,
-            drag_start,
-            drag_end,
-            input_pos,
-        )
-        if result_type is None:
-            print("Timeout waiting for response; retrying.")
-            continue
+        if fast_mode:
+            time.sleep(FAST_SEND_INTERVAL)
+            prev_count, result_type, tail, prev_signature = poll_latest_result(
+                prev_count,
+                prev_signature,
+                chat_pos,
+                args.copy_mode,
+                args.tail_pages,
+                drag_start,
+                drag_end,
+                input_pos,
+            )
+            if result_type is None:
+                continue
+        else:
+            time.sleep(AFTER_SEND_DELAY)
+            prev_count, result_type, tail, prev_signature = wait_for_new_result(
+                prev_count,
+                prev_signature,
+                chat_pos,
+                args.timeout,
+                args.copy_mode,
+                args.tail_pages,
+                drag_start,
+                drag_end,
+                input_pos,
+            )
+            if result_type is None:
+                print("Timeout waiting for response; retrying.")
+                continue
 
         level = None
-        if result_type != "강화 파괴":
+        if result_type == "강화 파괴":
+            current_level = 0
+        else:
             level = extract_level(tail)
-        if level is not None:
-            current_level = level
+            if level is not None:
+                current_level = level
 
         level_text = str(current_level) if current_level is not None else "unknown"
         print(f"[{attempts}] {result_type} (level {level_text})")
